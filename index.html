@@ -310,18 +310,47 @@ function machine(x,c,L,T){
   return i=>re[(i+N)%N]*g;
 }
 
+// Try several copies of the detector in turn
+async function loadListener(){
+  const pkg='@mediapipe/tasks-audio@';
+  const bases=['https://cdn.jsdelivr.net/npm/'+pkg+'0.10.21','https://cdn.jsdelivr.net/npm/'+pkg+'0.10.35','https://unpkg.com/'+pkg+'0.10.21'];
+  let last;
+  for(const base of bases){
+    try{
+      const lib=await import(base+'/audio_bundle.mjs');
+      return await lib.AudioClassifier.createFromOptions(await lib.FilesetResolver.forAudioTasks(base+'/wasm'),{
+        baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/1/yamnet.tflite'},
+        maxResults:15,scoreThreshold:0.03});
+    }catch(e){last=e;}
+  }
+  throw last;
+}
+
+// Backup list when the detector cannot load: finds loud or quiet stretches with no voice
+function basicList(data,box){
+  const P=periods(data),n=sr>>1,parts=[];
+  for(let a=0;a+n<=data.length;a+=n){
+    const p=P.slice(a/512|0,(a+n)/512|0),rms=Math.sqrt(data.subarray(a,a+n).reduce((t,v)=>t+v*v,0)/n);
+    parts.push({t:a/sr,rms,voice:p.filter(v=>v).length/(p.length||1)});
+  }
+  const top=Math.max(...parts.map(p=>p.rms),1e-6);
+  found={};speechy=[];
+  parts.filter(p=>p.voice<0.2&&p.rms>top*0.03).forEach(p=>{
+    const name='Unnamed noise at '+p.t.toFixed(1)+'s';
+    found[name]={times:[p.t],length:0.5};
+    const l=document.createElement('label'),c=document.createElement('input');
+    c.type='checkbox';c.value=name;l.style.fontWeight=400;
+    l.append(c,' '+name+': '+(p.rms>top*0.4?'loud':p.rms>top*0.1?'background':'barely audible'));
+    box.append(l);
+  });
+}
+
 // Sound detection with Google's YAMNet model, run inside the browser
 let classifier=null,found={},speechy=[];
 async function detect(data){
   const box=$('noises');box.textContent='Listening for noises…';found={};speechy=[];
   try{
-    if(!classifier){
-      const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-audio@0.10.35';
-      const lib=await import(base+'/audio_bundle.mjs');
-      classifier=await lib.AudioClassifier.createFromOptions(await lib.FilesetResolver.forAudioTasks(base+'/wasm'),{
-        baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/latest/yamnet.tflite'},
-        maxResults:15,scoreThreshold:0.03});
-    }
+    if(!classifier)classifier=await loadListener();
     const res=classifier.classify(data,sr);
     if(data!==raw)return;
     const rms=res.map(r=>{
@@ -350,8 +379,9 @@ async function detect(data){
       box.append(l);
     });
   }catch(e){
-    box.textContent='Noise detection failed: '+(e.message||e)+' ';
+    box.textContent='Could not load the sound namer, so noises are listed by time only. ';
     const b=document.createElement('button');b.textContent='Try again';b.onclick=()=>detect(data);box.append(b);
+    basicList(data,box);
   }
 }
 
@@ -361,8 +391,8 @@ function removeSounds(x){
   if(!ticked.length)return x;
   const hard=denoise(x,1),want=new Float32Array(x.length).fill(-1);
   ticked.forEach(n=>found[n].times.forEach(t=>{
-    const talk=speechy.includes(t),a=Math.round(t*sr);
-    for(let i=a;i<a+sr*0.975&&i<x.length;i++)want[i]=talk?1:0;
+    const talk=speechy.includes(t),a=Math.round(t*sr),len=found[n].length||0.975;
+    for(let i=a;i<a+sr*len&&i<x.length;i++)want[i]=talk?1:0;
   }));
   let mute=0,clean=0;const k=1/(sr*0.02);
   return x.map((v,i)=>{
