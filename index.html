@@ -208,8 +208,8 @@ function track(x){
 }
 
 // Auto-tune and depth: re-space each voice cycle (PSOLA)
-function retune(x,tune,depth){
-  if(!tune&&!depth)return x;
+function retune(x,tune,depth,ai=0){
+  if(!tune&&!depth&&!ai)return x;
   const M=track(x),def=sr*0.008;
   const steps={pen:[0,2,4,7,9],chr:[0,1,2,3,4,5,6,7,8,9,10,11],maj:[0,2,4,5,7,9,11],min:[0,2,3,5,7,8,10]}[$('scale').value];
   const fits=(n,k)=>steps.includes(((n-k)%12+12)%12);
@@ -221,6 +221,7 @@ function retune(x,tune,depth){
   // one correction per frame: higher levels snap faster and further
   let held=null,smooth=null;
   const amount=Math.min(1,1.2*tune**1.3),glide=0.9*(1-tune);
+  const voiced=M.filter(v=>v).sort((a,b)=>a-b),mid=voiced[voiced.length>>1]||50;
   const shift=M.map(m=>{
     if(!m){held=smooth=null;return 0;}
     let target=m,dist=99;
@@ -228,12 +229,20 @@ function retune(x,tune,depth){
     if(held!==null&&Math.abs(held-m)<dist+0.3)target=held;
     held=target;
     smooth=smooth===null?target:glide*smooth+(1-glide)*target;
-    return Math.max(-2.5,Math.min(2.5,(smooth-m)*amount));
+    const fix=Math.max(-2.5,Math.min(2.5,(smooth-m)*amount)),note=Math.round(m+fix);
+    // AI levels also remove natural pitch wavering
+    return fix+ai*(Math.round(note+0.5*ai*ai*(mid-note))-m-fix);
   });
   const idx=p=>Math.min(M.length-1,p/512|0);
   const at=p=>M[idx(p)]?sr/(440*2**((M[idx(p)]-69)/12)):0;
   const marks=[];
+  let was=false;
   for(let p=0;p<x.length;){
+    if(at(p)&&!was){
+      let top=0;const end=Math.min(x.length,p+at(p));
+      for(let i=p;i<end;i++)if(Math.abs(x[i])>top){top=Math.abs(x[i]);p=i;}
+    }
+    was=!!at(p);
     marks.push(p);
     const T=at(p)||def;let n=Math.round(p+T);
     if(at(p)){
@@ -252,11 +261,11 @@ function retune(x,tune,depth){
     while(m<marks.length-1&&Math.abs(marks[m+1]-t)<=Math.abs(marks[m]-t))m++;
     const c=marks[m],f=at(c),T=f||def;
     const ratio=f?2**((shift[idx(c)]-2.5*depth)/12):1;
-    const L=Math.round(T),centre=Math.round(t);
+    const L=Math.round(T),centre=Math.round(t),syn=f&&ai?machine(x,c,L,T):null;
     for(let i=-L;i<L;i++){
       const o=centre+i,q=c+i;
       if(o>=0&&o<x.length&&q>=0&&q<x.length){
-        const w=0.5+0.5*Math.cos(Math.PI*i/L);out[o]+=x[q]*w;norm[o]+=w;
+        const w=0.5+0.5*Math.cos(Math.PI*i/L);out[o]+=(syn?x[q]*(1-ai)+syn(i)*ai:x[q])*w;norm[o]+=w;
       }
     }
     t+=T/ratio;
@@ -265,7 +274,7 @@ function retune(x,tune,depth){
 }
 
 // Studio chain: EQ, compression, AI shimmer
-async function studio(x,depth,enh,ai){
+async function studio(x,depth,enh){
   const ctx=new OfflineAudioContext(1,x.length,sr),buf=ctx.createBuffer(1,x.length,sr);
   buf.copyToChannel(x,0);
   const src=ctx.createBufferSource();src.buffer=buf;
@@ -274,51 +283,31 @@ async function studio(x,depth,enh,ai){
   };
   const comp=ctx.createDynamicsCompressor();
   comp.threshold.value=-24;comp.ratio.value=1+3*enh;comp.attack.value=0.008;comp.release.value=0.2;
-  const chain=[src,eq('highpass',75,0),eq('lowshelf',170,6*depth),eq('peaking',350,-4*enh),
-    eq('peaking',3800,4*enh),eq('peaking',7000,-3*enh,2),eq('highshelf',11000,4*enh),comp];
+  const chain=[src,eq('highpass',75,0),eq('lowshelf',180,9*depth),eq('peaking',350,-5*enh),
+    eq('peaking',3200,6*enh),eq('peaking',7000,-3*enh,2),eq('highshelf',9000,6*enh),comp];
   chain.reduce((a,b)=>(a.connect(b),b));
   comp.connect(ctx.destination);
   src.start();
-  const y=robot((await ctx.startRendering()).getChannelData(0),ai);
+  const y=(await ctx.startRendering()).getChannelData(0);
   let peak=0;for(const v of y)peak=Math.max(peak,Math.abs(v));
   return peak?y.map(v=>v*0.89/peak):y;
 }
 
-// AI voice: a vocoder rebuilds your words with a synthetic tone. At 100% no original audio is left
-function robot(x,ai){
-  if(!ai)return x;
-  const N=1024,H=256,M=track(x),voiced=M.filter(m=>m).sort((a,b)=>a-b),mid=voiced[voiced.length>>1]||50;
-  const car=new Float32Array(x.length);
-  let ph=0,seed=1;
-  for(let i=0;i<x.length;i++){
-    const m=M[Math.min(M.length-1,i/512|0)];
-    seed=(seed*16807)%2147483647;
-    const noise=seed/1073741823-1;
-    if(m){ph=(ph+440*2**((Math.round(mid+(m-mid)*(1-0.7*ai))-69)/12)/sr)%1;car[i]=2*ph-1+0.03*noise;}
-    else car[i]=noise*0.5;
+// AI voice: swap each voice pulse for a machine-like one. Still a single voice
+function machine(x,c,L,T){
+  const N=2048,re=new Float32Array(N),im=new Float32Array(N),w=i=>0.5+0.5*Math.cos(Math.PI*i/L);
+  for(let i=-L;i<L;i++)re[(i+N)%N]=(x[c+i]||0)*w(i);
+  fft(re,im);
+  const mag=re.map((v,k)=>Math.hypot(v,im[k])),r=Math.max(1,Math.round(N/T/2));
+  for(let k=0;k<N;k++){
+    let t=0;for(let q=-r;q<=r;q++)t+=mag[(k+q+N)%N];
+    re[k]=t/(2*r+1);im[k]=0;
   }
-  const win=new Float32Array(N).map((_,i)=>0.5-0.5*Math.cos(2*Math.PI*i/N));
-  const envelope=(re,im)=>{
-    const sum=new Float64Array(N/2+2);
-    for(let k=0;k<=N/2;k++)sum[k+1]=sum[k]+re[k]*re[k]+im[k]*im[k];
-    return k=>{const a=Math.max(0,k-4),b=Math.min(N/2+1,k+5);return Math.sqrt((sum[b]-sum[a])/(b-a));};
-  };
-  const voc=new Float32Array(x.length);
-  for(let s=-N+H;s<x.length;s+=H){
-    const a=new Float32Array(N),ai_=new Float32Array(N),b=new Float32Array(N),bi=new Float32Array(N);
-    for(let i=0;i<N;i++){a[i]=(x[s+i]||0)*win[i];b[i]=(car[s+i]||0)*win[i];}
-    fft(a,ai_);fft(b,bi);
-    const ev=envelope(a,ai_),ec=envelope(b,bi);
-    for(let k=0;k<=N/2;k++){
-      const g=ev(k)/(ec(k)+1e-6);b[k]*=g;bi[k]*=g;
-      if(k>0&&k<N/2){b[N-k]=b[k];bi[N-k]=-bi[k];}
-    }
-    fft(b,bi,true);
-    for(let i=0;i<N;i++)if(s+i>=0&&s+i<x.length)voc[s+i]+=b[i]/N*win[i]/1.5;
-  }
-  let a=0,b=1e-9;for(let i=0;i<x.length;i++){a+=x[i]*x[i];b+=voc[i]*voc[i];}
-  const level=Math.sqrt(a/b);
-  return x.map((v,i)=>v*(1-ai)+voc[i]*level*ai);
+  fft(re,im,true);
+  let a=0,b=1e-9;
+  for(let i=-L;i<L;i++){const v=(x[c+i]||0)*w(i),u=re[(i+N)%N]*w(i);a+=v*v;b+=u*u;}
+  const g=Math.sqrt(a/b)*(x[c]<0?-1:1);
+  return i=>re[(i+N)%N]*g;
 }
 
 // Sound detection with Google's YAMNet model, run inside the browser
@@ -327,7 +316,7 @@ async function detect(data){
   const box=$('noises');box.textContent='Listening for noises…';found={};speechy=[];
   try{
     if(!classifier){
-      const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-audio@0.10.0';
+      const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-audio@0.10.35';
       const lib=await import(base+'/audio_bundle.mjs');
       classifier=await lib.AudioClassifier.createFromOptions(await lib.FilesetResolver.forAudioTasks(base+'/wasm'),{
         baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/latest/yamnet.tflite'},
@@ -360,7 +349,10 @@ async function detect(data){
       l.append(c,` ${n}: ${loud}, at ${f.times.slice(0,4).map(t=>Math.round(t)+'s').join(', ')}${f.score<0.2?' (unsure)':''}`);
       box.append(l);
     });
-  }catch(e){box.textContent='Noise detection could not load. Check your internet and upload again. The other tools still work.';}
+  }catch(e){
+    box.textContent='Noise detection failed: '+(e.message||e)+' ';
+    const b=document.createElement('button');b.textContent='Try again';b.onclick=()=>detect(data);box.append(b);
+  }
 }
 
 // Lower ticked sounds: near-mute when you are not talking, clean harder when you are
@@ -397,9 +389,9 @@ $('go').onclick=async()=>{
     say('1 of 3: removing noise…');await wait();
     let x=denoise(removeSounds(raw),val('noise'));
     say('2 of 3: tuning your voice…');await wait();
-    x=retune(x,val('tune'),val('depth'));
+    x=retune(x,val('tune'),val('depth'),val('ai'));
     say('3 of 3: studio polish…');await wait();
-    x=await studio(x,val('depth'),val('enh'),val('ai'));
+    x=await studio(x,val('depth'),val('enh'));
     const url=URL.createObjectURL(wav(x,sr));
     $('after').src=url;$('dl').href=url;$('results').hidden=false;draw(x);
     say('Done. Compare the two below. Change a slider and enhance again if needed.');
