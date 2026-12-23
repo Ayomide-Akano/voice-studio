@@ -47,7 +47,7 @@ a.btn{display:inline-block;text-decoration:none}
 <label>Auto-tune <output></output><input id="tune" type="range" max="100" value="20"></label>
 <div class="row">
 <select id="key" aria-label="Key"></select>
-<select id="scale" aria-label="Scale"><option value="chr">All notes</option><option value="maj">Major</option><option value="min">Minor</option></select>
+<select id="scale" aria-label="Scale"><option value="pen">Strong (pentatonic)</option><option value="chr">Subtle (all notes)</option><option value="maj">Major</option><option value="min">Minor</option></select>
 </div>
 <label>Clarity and punch <output></output><input id="enh" type="range" max="100" value="60"></label>
 <label>AI voice effect <output></output><input id="ai" type="range" max="100" value="15"></label>
@@ -196,7 +196,8 @@ function periods(x){
 function retune(x,tune,depth){
   if(!tune&&!depth)return x;
   const P=periods(x),def=sr*0.008,key=+$('key').value;
-  const steps={chr:[0,1,2,3,4,5,6,7,8,9,10,11],maj:[0,2,4,5,7,9,11],min:[0,2,3,5,7,8,10]}[$('scale').value];
+  const steps={pen:[0,2,4,7,9],chr:[0,1,2,3,4,5,6,7,8,9,10,11],maj:[0,2,4,5,7,9,11],min:[0,2,3,5,7,8,10]}[$('scale').value];
+  let held=null;
   const at=p=>P[Math.min(P.length-1,p/512|0)];
   const marks=[];
   for(let p=0;p<x.length;){
@@ -217,6 +218,9 @@ function retune(x,tune,depth){
       let target=midi,dist=99;
       for(let n=Math.floor(midi)-3;n<=midi+3;n++)
         if(steps.includes(((n-key)%12+12)%12)&&Math.abs(n-midi)<dist){dist=Math.abs(n-midi);target=n;}
+      // hold the note until the voice clearly moves, giving flat auto-tune steps
+      if(held!==null&&Math.abs(held-midi)<Math.abs(target-midi)+0.4)target=held;
+      held=target;
       ratio=2**(((target-midi)*tune-2.5*depth)/12);
     }
     const L=Math.round(T),centre=Math.round(t);
@@ -245,16 +249,21 @@ async function studio(x,depth,enh,ai){
     eq('peaking',3800,4*enh),eq('peaking',7000,-3*enh,2),eq('highshelf',11000,4*enh),comp];
   chain.reduce((a,b)=>(a.connect(b),b));
   comp.connect(ctx.destination);
-  if(ai){
-    const dl=ctx.createDelay(),lfo=ctx.createOscillator(),sweep=ctx.createGain(),fb=ctx.createGain(),wet=ctx.createGain();
-    dl.delayTime.value=0.007;lfo.frequency.value=0.6;sweep.gain.value=0.002;fb.gain.value=0.45*ai;wet.gain.value=0.7*ai;
-    lfo.connect(sweep).connect(dl.delayTime);comp.connect(dl);dl.connect(fb).connect(dl);dl.connect(wet).connect(ctx.destination);
-    lfo.start();
-  }
   src.start();
-  const y=(await ctx.startRendering()).getChannelData(0);
+  const y=robot((await ctx.startRendering()).getChannelData(0),ai);
   let peak=0;for(const v of y)peak=Math.max(peak,Math.abs(v));
   return peak?y.map(v=>v*0.89/peak):y;
+}
+
+// AI voice: metallic resonance plus a light robotic buzz
+function robot(x,ai){
+  if(!ai)return x;
+  const D=Math.round(sr*0.006),comb=new Float32Array(x.length);
+  return x.map((v,i)=>{
+    comb[i]=v+0.7*(i>=D?comb[i-D]:0);
+    const metal=comb[i]*0.45,buzz=v*Math.sin(2*Math.PI*60*i/sr)*1.4;
+    return v*(1-ai)+ai*(0.7*metal+0.3*buzz);
+  });
 }
 
 function wav(d,rate){
