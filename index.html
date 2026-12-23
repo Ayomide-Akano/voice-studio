@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Voice Studio</title>
+<link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:#eef1f7;--card:#fff;--ink:#17213a;--mute:#5b6580;--line:#d5dbe8;--hot:#d9364c}
+@media(prefers-color-scheme:dark){:root{--bg:#101728;--card:#19223a;--ink:#eef1f7;--mute:#9fabc8;--line:#2d395a;--hot:#ff6b7d}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Sora,system-ui,sans-serif}
+main{max-width:620px;margin:auto;padding:24px 16px}
+h1{font-size:2rem;margin:0}p{color:var(--mute);margin:4px 0 16px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px}
+canvas{width:100%;height:90px;display:block;margin-bottom:12px}
+button,.btn,select{font:600 15px Sora,system-ui,sans-serif;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:11px 16px;cursor:pointer}
+.main{background:var(--hot);border-color:var(--hot);color:#fff}
+button:disabled{opacity:.45;cursor:default}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+label{display:block;margin:12px 0;font-weight:600}
+label output{float:right;color:var(--hot)}
+input[type=range]{width:100%;accent-color:var(--hot)}
+input[type=file]{display:none}
+audio{width:100%;margin-bottom:10px}
+a.btn{display:inline-block;text-decoration:none}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>Voice Studio</h1>
+<p>Turn a voice note into a clean voiceover. Your audio stays on your device.</p>
+
+<section>
+<canvas id="wave" width="1000" height="160"></canvas>
+<div class="row">
+<button id="rec" class="main">Record</button>
+<label class="btn" style="margin:0">Upload voice note<input id="file" type="file" accept="audio/*,.opus,.ogg,.m4a"></label>
+</div>
+<p id="status" role="status" style="margin:10px 0 0">Record or upload to begin. Start with 1 second of silence.</p>
+</section>
+
+<section>
+<label>Noise removal <output></output><input id="noise" type="range" max="100" value="60"></label>
+<label>Voice depth <output></output><input id="depth" type="range" max="100" value="35"></label>
+<label>Auto-tune <output></output><input id="tune" type="range" max="100" value="20"></label>
+<div class="row">
+<select id="key" aria-label="Key"></select>
+<select id="scale" aria-label="Scale"><option value="chr">All notes</option><option value="maj">Major</option><option value="min">Minor</option></select>
+</div>
+<label>Clarity and punch <output></output><input id="enh" type="range" max="100" value="60"></label>
+<label>AI voice effect <output></output><input id="ai" type="range" max="100" value="15"></label>
+<button id="go" class="main" disabled>Enhance voice</button>
+</section>
+
+<section id="results" hidden>
+<b>Original</b><audio id="before" controls></audio>
+<b>Enhanced</b><audio id="after" controls></audio>
+<a id="dl" class="btn main" download="voiceover.wav">Download WAV</a>
+</section>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+let raw=null,sr=48000,recorder=null;
+const say=t=>$('status').textContent=t;
+const wait=()=>new Promise(r=>setTimeout(r,30));
+'C C# D D# E F F# G G# A A# B'.split(' ').forEach((n,i)=>$('key').add(new Option('Key of '+n,i)));
+document.querySelectorAll('input[type=range]').forEach(s=>{
+  const show=()=>s.parentNode.querySelector('output').textContent=s.value+'%';
+  s.oninput=show;show();
+});
+
+function draw(d){
+  const c=$('wave').getContext('2d'),step=Math.max(1,Math.floor(d.length/250));
+  c.clearRect(0,0,1000,160);
+  c.fillStyle=getComputedStyle(document.body).getPropertyValue('--hot');
+  for(let i=0;i<250;i++){
+    let m=0;for(let j=i*step;j<(i+1)*step&&j<d.length;j++)m=Math.max(m,Math.abs(d[j]));
+    const h=Math.max(2,m*150);c.fillRect(i*4,80-h/2,2.5,h);
+  }
+}
+
+async function load(blob){
+  try{
+    say('Loading audio…');
+    const ctx=new AudioContext();
+    const buf=await ctx.decodeAudioData(await blob.arrayBuffer());
+    ctx.close();
+    if(buf.duration>300)return say('Please use a clip under 5 minutes.');
+    if(buf.duration<0.5)return say('That clip is too short. Record at least 1 second.');
+    sr=buf.sampleRate;raw=new Float32Array(buf.length);
+    for(let c=0;c<buf.numberOfChannels;c++)
+      buf.getChannelData(c).forEach((v,i)=>raw[i]+=v/buf.numberOfChannels);
+    $('before').src=URL.createObjectURL(wav(raw,sr));
+    $('results').hidden=true;$('go').disabled=false;draw(raw);
+    say('Ready. Set your sliders, then tap Enhance voice.');
+  }catch(e){say('This browser cannot read that file. Try MP3, M4A or WAV.');}
+}
+$('file').onchange=e=>{if(e.target.files[0])load(e.target.files[0]);e.target.value='';};
+
+$('rec').onclick=async()=>{
+  if(recorder&&recorder.state==='recording')return recorder.stop();
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    const chunks=[];recorder=new MediaRecorder(stream);
+    recorder.ondataavailable=e=>chunks.push(e.data);
+    recorder.onstop=()=>{
+      stream.getTracks().forEach(t=>t.stop());$('rec').textContent='Record';
+      load(new Blob(chunks,{type:recorder.mimeType}));
+    };
+    recorder.start();$('rec').textContent='Stop recording';
+    say('Recording… stay quiet for 1 second, then speak.');
+  }catch(e){say('Microphone blocked. Allow mic access in your browser settings.');}
+};
+
+function fft(re,im,inv){
+  const n=re.length;
+  for(let i=1,j=0;i<n;i++){
+    let b=n>>1;for(;j&b;b>>=1)j^=b;j^=b;
+    if(i<j){[re[i],re[j]]=[re[j],re[i]];[im[i],im[j]]=[im[j],im[i]];}
+  }
+  for(let len=2;len<=n;len<<=1){
+    const a=(inv?2:-2)*Math.PI/len,wr=Math.cos(a),wi=Math.sin(a);
+    for(let i=0;i<n;i+=len){
+      let cr=1,ci=0;
+      for(let k=0;k<len/2;k++){
+        const p=i+k,q=p+len/2,tr=re[q]*cr-im[q]*ci,ti=re[q]*ci+im[q]*cr;
+        re[q]=re[p]-tr;im[q]=im[p]-ti;re[p]+=tr;im[p]+=ti;
+        const t=cr*wr-ci*wi;ci=cr*wi+ci*wr;cr=t;
+      }
+    }
+  }
+}
+
+// Spectral gate: learn the noise from the quietest frames, then subtract it
+function denoise(x,amt){
+  if(!amt)return x;
+  const N=2048,H=512,win=new Float32Array(N).map((_,i)=>0.5-0.5*Math.cos(2*Math.PI*i/N));
+  const frame=s=>{
+    const re=new Float32Array(N),im=new Float32Array(N);
+    for(let i=0;i<N;i++)re[i]=(x[s+i]||0)*win[i];
+    return[re,im];
+  };
+  const energies=[];
+  for(let s=0;s+N<=x.length;s+=H){
+    let e=0;for(let i=0;i<N;i++)e+=x[s+i]*x[s+i];
+    if(e>1e-7)energies.push([e,s]);
+  }
+  energies.sort((a,b)=>a[0]-b[0]);
+  const quiet=energies.slice(0,Math.max(5,energies.length/10|0)),noise=new Float32Array(N);
+  quiet.forEach(([,s])=>{
+    const[re,im]=frame(s);fft(re,im);
+    for(let k=0;k<N;k++)noise[k]+=Math.hypot(re[k],im[k])/quiet.length;
+  });
+  const out=new Float32Array(x.length),norm=new Float32Array(x.length),prev=new Float32Array(N);
+  for(let s=-N+H;s<x.length;s+=H){
+    const[re,im]=frame(s);fft(re,im);
+    for(let k=0;k<N;k++){
+      const mag=Math.hypot(re[k],im[k])+1e-12;
+      const g=Math.max(1-0.93*amt,1-(1+1.5*amt)*noise[k]/mag,prev[k]*0.6);
+      prev[k]=g;re[k]*=g;im[k]*=g;
+    }
+    fft(re,im,true);
+    for(let i=0;i<N;i++){
+      const p=s+i;
+      if(p>=0&&p<x.length){out[p]+=re[i]/N*win[i];norm[p]+=win[i]*win[i];}
+    }
+  }
+  return out.map((v,i)=>v/(norm[i]||1));
+}
+
+// Pitch period (in samples) every 512 samples; 0 means no clear pitch
+function periods(x){
+  const D=4,r=sr/D,d=new Float32Array(x.length/D|0);
+  for(let i=0;i<d.length;i++)d[i]=(x[i*D]+x[i*D+1]+x[i*D+2]+x[i*D+3])/4;
+  const lo=r/450|0,hi=r/70|0,W=512,res=[];
+  for(let s=0;s*512<x.length;s++){
+    const a=s*128,v=new Float32Array(hi+2);let sum=0,best=0;v[0]=1;
+    for(let t=1;t<=hi+1;t++){
+      let df=0;for(let i=0;i<W;i++){const q=(d[a+i]||0)-(d[a+i+t]||0);df+=q*q;}
+      sum+=df;v[t]=sum?df*t/sum:1;
+    }
+    for(let t=lo;t<=hi;t++)if(v[t]<0.18){
+      while(t<hi&&v[t+1]<v[t])t++;
+      const p=v[t-1],n=v[t+1],den=p-2*v[t]+n;
+      best=(t+(den?(p-n)/(2*den):0))*D;break;
+    }
+    res.push(best);
+  }
+  return res;
+}
+
+// Auto-tune and depth: re-space each voice cycle (PSOLA)
+function retune(x,tune,depth){
+  if(!tune&&!depth)return x;
+  const P=periods(x),def=sr*0.008,key=+$('key').value;
+  const steps={chr:[0,1,2,3,4,5,6,7,8,9,10,11],maj:[0,2,4,5,7,9,11],min:[0,2,3,5,7,8,10]}[$('scale').value];
+  const at=p=>P[Math.min(P.length-1,p/512|0)];
+  const marks=[];
+  for(let p=0;p<x.length;){
+    marks.push(p);
+    const T=at(p)||def;let n=Math.round(p+T);
+    if(at(p)){
+      let top=-2;
+      for(let i=Math.round(p+T*0.8);i<=p+T*1.2&&i<x.length;i++)if(x[i]>top){top=x[i];n=i;}
+    }
+    p=Math.max(n,p+1);
+  }
+  const out=new Float32Array(x.length),norm=new Float32Array(x.length);
+  for(let t=0,m=0;t<x.length;){
+    while(m<marks.length-1&&Math.abs(marks[m+1]-t)<=Math.abs(marks[m]-t))m++;
+    const c=marks[m],f=at(c),T=f||def;let ratio=1;
+    if(f){
+      const midi=69+12*Math.log2(sr/f/440);
+      let target=midi,dist=99;
+      for(let n=Math.floor(midi)-3;n<=midi+3;n++)
+        if(steps.includes(((n-key)%12+12)%12)&&Math.abs(n-midi)<dist){dist=Math.abs(n-midi);target=n;}
+      ratio=2**(((target-midi)*tune-2.5*depth)/12);
+    }
+    const L=Math.round(T),centre=Math.round(t);
+    for(let i=-L;i<L;i++){
+      const o=centre+i,s=c+i;
+      if(o>=0&&o<x.length&&s>=0&&s<x.length){
+        const w=0.5+0.5*Math.cos(Math.PI*i/L);out[o]+=x[s]*w;norm[o]+=w;
+      }
+    }
+    t+=T/ratio;
+  }
+  return out.map((v,i)=>v/Math.max(1,norm[i]));
+}
+
+// Studio chain: EQ, compression, AI shimmer
+async function studio(x,depth,enh,ai){
+  const ctx=new OfflineAudioContext(1,x.length,sr),buf=ctx.createBuffer(1,x.length,sr);
+  buf.copyToChannel(x,0);
+  const src=ctx.createBufferSource();src.buffer=buf;
+  const eq=(type,freq,gain,Q=0.8)=>{
+    const f=ctx.createBiquadFilter();f.type=type;f.frequency.value=freq;f.gain.value=gain;f.Q.value=Q;return f;
+  };
+  const comp=ctx.createDynamicsCompressor();
+  comp.threshold.value=-24;comp.ratio.value=1+3*enh;comp.attack.value=0.008;comp.release.value=0.2;
+  const chain=[src,eq('highpass',75,0),eq('lowshelf',170,6*depth),eq('peaking',350,-4*enh),
+    eq('peaking',3800,4*enh),eq('peaking',7000,-3*enh,2),eq('highshelf',11000,4*enh),comp];
+  chain.reduce((a,b)=>(a.connect(b),b));
+  comp.connect(ctx.destination);
+  if(ai){
+    const dl=ctx.createDelay(),lfo=ctx.createOscillator(),sweep=ctx.createGain(),fb=ctx.createGain(),wet=ctx.createGain();
+    dl.delayTime.value=0.007;lfo.frequency.value=0.6;sweep.gain.value=0.002;fb.gain.value=0.45*ai;wet.gain.value=0.7*ai;
+    lfo.connect(sweep).connect(dl.delayTime);comp.connect(dl);dl.connect(fb).connect(dl);dl.connect(wet).connect(ctx.destination);
+    lfo.start();
+  }
+  src.start();
+  const y=(await ctx.startRendering()).getChannelData(0);
+  let peak=0;for(const v of y)peak=Math.max(peak,Math.abs(v));
+  return peak?y.map(v=>v*0.89/peak):y;
+}
+
+function wav(d,rate){
+  const v=new DataView(new ArrayBuffer(44+d.length*2));
+  const text=(o,s)=>[...s].forEach((c,i)=>v.setUint8(o+i,c.charCodeAt(0)));
+  text(0,'RIFF');v.setUint32(4,36+d.length*2,true);text(8,'WAVEfmt ');
+  v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+  v.setUint32(24,rate,true);v.setUint32(28,rate*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);
+  text(36,'data');v.setUint32(40,d.length*2,true);
+  d.forEach((s,i)=>v.setInt16(44+i*2,Math.max(-1,Math.min(1,s))*32767,true));
+  return new Blob([v],{type:'audio/wav'});
+}
+
+$('go').onclick=async()=>{
+  const val=id=>$(id).value/100;
+  $('go').disabled=true;
+  try{
+    say('1 of 3: removing noise…');await wait();
+    let x=denoise(raw,val('noise'));
+    say('2 of 3: tuning your voice…');await wait();
+    x=retune(x,val('tune'),val('depth'));
+    say('3 of 3: studio polish…');await wait();
+    x=await studio(x,val('depth'),val('enh'),val('ai'));
+    const url=URL.createObjectURL(wav(x,sr));
+    $('after').src=url;$('dl').href=url;$('results').hidden=false;draw(x);
+    say('Done. Compare the two below. Change a slider and enhance again if needed.');
+  }catch(e){say('Processing failed. Try a shorter clip.');}
+  $('go').disabled=false;
+};
+</script>
+</body>
+</html>
