@@ -47,10 +47,11 @@ a.btn{display:inline-block;text-decoration:none}
 <label>Auto-tune <output></output><input id="tune" type="range" max="100" value="20"></label>
 <div class="row">
 <select id="key" aria-label="Key"></select>
-<select id="scale" aria-label="Scale"><option value="pen">Strong (pentatonic)</option><option value="chr">Subtle (all notes)</option><option value="maj">Major</option><option value="min">Minor</option></select>
+<select id="scale" aria-label="Scale"><option value="maj">Major</option><option value="chr">All notes</option><option value="pen">Pentatonic</option><option value="min">Minor</option></select>
 </div>
 <label>Clarity and punch <output></output><input id="enh" type="range" max="100" value="60"></label>
 <label>AI voice effect <output></output><input id="ai" type="range" max="100" value="15"></label>
+<div id="noises"></div>
 <button id="go" class="main" disabled>Enhance voice</button>
 </section>
 
@@ -67,6 +68,7 @@ let raw=null,sr=48000,recorder=null;
 const say=t=>$('status').textContent=t;
 const wait=()=>new Promise(r=>setTimeout(r,30));
 'C C# D D# E F F# G G# A A# B'.split(' ').forEach((n,i)=>$('key').add(new Option('Key of '+n,i)));
+$('key').add(new Option('Auto key',-1),0);$('key').value=-1;
 document.querySelectorAll('input[type=range]').forEach(s=>{
   const show=()=>s.parentNode.querySelector('output').textContent=s.value+'%';
   s.oninput=show;show();
@@ -96,6 +98,7 @@ async function load(blob){
     $('before').src=URL.createObjectURL(wav(raw,sr));
     $('results').hidden=true;$('go').disabled=false;draw(raw);
     say('Ready. Set your sliders, then tap Enhance voice.');
+    detect(raw);
   }catch(e){say('This browser cannot read that file. Try MP3, M4A or WAV.');}
 }
 $('file').onchange=e=>{if(e.target.files[0])load(e.target.files[0]);e.target.value='';};
@@ -192,42 +195,68 @@ function periods(x){
   return res;
 }
 
+// Clean pitch track in MIDI notes (0 = unvoiced); removes octave errors that cause siren sounds
+function track(x){
+  const raw=periods(x).map(p=>p&&sr/p<450?69+12*Math.log2(sr/p/440):0);
+  const med=(i,r)=>{const a=raw.slice(Math.max(0,i-r),i+r+1).filter(v=>v).sort((p,q)=>p-q);return a[a.length>>1]||0;};
+  return raw.map((m,i)=>{
+    if(!m)return 0;
+    const ref=med(i,30);
+    while(m-ref>7)m-=12;while(ref-m>7)m+=12;
+    const near=med(i,2);return Math.abs(m-near)>3?near:m;
+  });
+}
+
 // Auto-tune and depth: re-space each voice cycle (PSOLA)
 function retune(x,tune,depth){
   if(!tune&&!depth)return x;
-  const P=periods(x),def=sr*0.008,key=+$('key').value;
+  const M=track(x),def=sr*0.008;
   const steps={pen:[0,2,4,7,9],chr:[0,1,2,3,4,5,6,7,8,9,10,11],maj:[0,2,4,5,7,9,11],min:[0,2,3,5,7,8,10]}[$('scale').value];
-  let held=null;
-  const at=p=>P[Math.min(P.length-1,p/512|0)];
+  const fits=(n,k)=>steps.includes(((n-k)%12+12)%12);
+  let key=+$('key').value;
+  if(key<0){
+    let best=-1;
+    for(let k=0;k<12;k++){const c=M.filter(m=>m&&fits(Math.round(m),k)).length;if(c>best){best=c;key=k;}}
+  }
+  // one correction per frame: higher levels snap faster and further
+  let held=null,smooth=null;
+  const amount=Math.min(1,1.2*tune**1.3),glide=0.9*(1-tune);
+  const shift=M.map(m=>{
+    if(!m){held=smooth=null;return 0;}
+    let target=m,dist=99;
+    for(let n=Math.floor(m)-3;n<=m+3;n++)if(fits(n,key)&&Math.abs(n-m)<dist){dist=Math.abs(n-m);target=n;}
+    if(held!==null&&Math.abs(held-m)<dist+0.3)target=held;
+    held=target;
+    smooth=smooth===null?target:glide*smooth+(1-glide)*target;
+    return Math.max(-2.5,Math.min(2.5,(smooth-m)*amount));
+  });
+  const idx=p=>Math.min(M.length-1,p/512|0);
+  const at=p=>M[idx(p)]?sr/(440*2**((M[idx(p)]-69)/12)):0;
   const marks=[];
   for(let p=0;p<x.length;){
     marks.push(p);
     const T=at(p)||def;let n=Math.round(p+T);
     if(at(p)){
-      let top=-2;
-      for(let i=Math.round(p+T*0.8);i<=p+T*1.2&&i<x.length;i++)if(x[i]>top){top=x[i];n=i;}
+      // line up each cycle with the last one, which prevents wobble
+      let top=-Infinity;const h=T/2|0;
+      for(let c=Math.round(p+T*0.85);c<=p+T*1.15;c++){
+        let sum=0,en=1e-9;
+        for(let i=-h;i<h;i+=2){const b=x[c+i]||0;sum+=(x[p+i]||0)*b;en+=b*b;}
+        if(sum/Math.sqrt(en)>top){top=sum/Math.sqrt(en);n=c;}
+      }
     }
     p=Math.max(n,p+1);
   }
   const out=new Float32Array(x.length),norm=new Float32Array(x.length);
   for(let t=0,m=0;t<x.length;){
     while(m<marks.length-1&&Math.abs(marks[m+1]-t)<=Math.abs(marks[m]-t))m++;
-    const c=marks[m],f=at(c),T=f||def;let ratio=1;
-    if(f){
-      const midi=69+12*Math.log2(sr/f/440);
-      let target=midi,dist=99;
-      for(let n=Math.floor(midi)-3;n<=midi+3;n++)
-        if(steps.includes(((n-key)%12+12)%12)&&Math.abs(n-midi)<dist){dist=Math.abs(n-midi);target=n;}
-      // hold the note until the voice clearly moves, giving flat auto-tune steps
-      if(held!==null&&Math.abs(held-midi)<Math.abs(target-midi)+0.4)target=held;
-      held=target;
-      ratio=2**(((target-midi)*tune-2.5*depth)/12);
-    }
+    const c=marks[m],f=at(c),T=f||def;
+    const ratio=f?2**((shift[idx(c)]-2.5*depth)/12):1;
     const L=Math.round(T),centre=Math.round(t);
     for(let i=-L;i<L;i++){
-      const o=centre+i,s=c+i;
-      if(o>=0&&o<x.length&&s>=0&&s<x.length){
-        const w=0.5+0.5*Math.cos(Math.PI*i/L);out[o]+=x[s]*w;norm[o]+=w;
+      const o=centre+i,q=c+i;
+      if(o>=0&&o<x.length&&q>=0&&q<x.length){
+        const w=0.5+0.5*Math.cos(Math.PI*i/L);out[o]+=x[q]*w;norm[o]+=w;
       }
     }
     t+=T/ratio;
@@ -255,14 +284,98 @@ async function studio(x,depth,enh,ai){
   return peak?y.map(v=>v*0.89/peak):y;
 }
 
-// AI voice: metallic resonance plus a light robotic buzz
+// AI voice: a vocoder rebuilds your words with a synthetic tone. At 100% no original audio is left
 function robot(x,ai){
   if(!ai)return x;
-  const D=Math.round(sr*0.006),comb=new Float32Array(x.length);
+  const N=1024,H=256,M=track(x),voiced=M.filter(m=>m).sort((a,b)=>a-b),mid=voiced[voiced.length>>1]||50;
+  const car=new Float32Array(x.length);
+  let ph=0,seed=1;
+  for(let i=0;i<x.length;i++){
+    const m=M[Math.min(M.length-1,i/512|0)];
+    seed=(seed*16807)%2147483647;
+    const noise=seed/1073741823-1;
+    if(m){ph=(ph+440*2**((Math.round(mid+(m-mid)*(1-0.7*ai))-69)/12)/sr)%1;car[i]=2*ph-1+0.03*noise;}
+    else car[i]=noise*0.5;
+  }
+  const win=new Float32Array(N).map((_,i)=>0.5-0.5*Math.cos(2*Math.PI*i/N));
+  const envelope=(re,im)=>{
+    const sum=new Float64Array(N/2+2);
+    for(let k=0;k<=N/2;k++)sum[k+1]=sum[k]+re[k]*re[k]+im[k]*im[k];
+    return k=>{const a=Math.max(0,k-4),b=Math.min(N/2+1,k+5);return Math.sqrt((sum[b]-sum[a])/(b-a));};
+  };
+  const voc=new Float32Array(x.length);
+  for(let s=-N+H;s<x.length;s+=H){
+    const a=new Float32Array(N),ai_=new Float32Array(N),b=new Float32Array(N),bi=new Float32Array(N);
+    for(let i=0;i<N;i++){a[i]=(x[s+i]||0)*win[i];b[i]=(car[s+i]||0)*win[i];}
+    fft(a,ai_);fft(b,bi);
+    const ev=envelope(a,ai_),ec=envelope(b,bi);
+    for(let k=0;k<=N/2;k++){
+      const g=ev(k)/(ec(k)+1e-6);b[k]*=g;bi[k]*=g;
+      if(k>0&&k<N/2){b[N-k]=b[k];bi[N-k]=-bi[k];}
+    }
+    fft(b,bi,true);
+    for(let i=0;i<N;i++)if(s+i>=0&&s+i<x.length)voc[s+i]+=b[i]/N*win[i]/1.5;
+  }
+  let a=0,b=1e-9;for(let i=0;i<x.length;i++){a+=x[i]*x[i];b+=voc[i]*voc[i];}
+  const level=Math.sqrt(a/b);
+  return x.map((v,i)=>v*(1-ai)+voc[i]*level*ai);
+}
+
+// Sound detection with Google's YAMNet model, run inside the browser
+let classifier=null,found={},speechy=[];
+async function detect(data){
+  const box=$('noises');box.textContent='Listening for noises…';found={};speechy=[];
+  try{
+    if(!classifier){
+      const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-audio@0.10.0';
+      const lib=await import(base+'/audio_bundle.mjs');
+      classifier=await lib.AudioClassifier.createFromOptions(await lib.FilesetResolver.forAudioTasks(base+'/wasm'),{
+        baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/latest/yamnet.tflite'},
+        maxResults:15,scoreThreshold:0.03});
+    }
+    const res=classifier.classify(data,sr);
+    if(data!==raw)return;
+    const rms=res.map(r=>{
+      const a=Math.round((r.timestampMs||0)/1000*sr),part=data.subarray(a,a+Math.round(0.975*sr));
+      return Math.sqrt(part.reduce((t,v)=>t+v*v,0)/(part.length||1));
+    });
+    const top=Math.max(...rms,1e-6);
+    res.forEach((r,i)=>{
+      const start=(r.timestampMs||0)/1000;
+      r.classifications[0].categories.forEach(c=>{
+        const n=c.categoryName;
+        if(n==='Speech'&&c.score>0.3)speechy.push(start);
+        if(/^(Speech|Silence|Narration|Male speech|Female speech|Inside|Outside)/.test(n))return;
+        const f=found[n]||(found[n]={times:[],level:0,score:0});
+        f.times.push(start);f.level=Math.max(f.level,rms[i]/top);f.score=Math.max(f.score,c.score);
+      });
+    });
+    const names=Object.keys(found).sort((a,b)=>found[b].score-found[a].score);
+    box.innerHTML=names.length?'<b>Sounds detected. Tick the ones to remove.</b>':'No other sounds detected.';
+    names.forEach(n=>{
+      const f=found[n],l=document.createElement('label'),c=document.createElement('input');
+      c.type='checkbox';c.value=n;
+      const loud=f.level>0.4?'loud':f.level>0.08?'background':'barely audible';
+      l.style.fontWeight=400;
+      l.append(c,` ${n}: ${loud}, at ${f.times.slice(0,4).map(t=>Math.round(t)+'s').join(', ')}${f.score<0.2?' (unsure)':''}`);
+      box.append(l);
+    });
+  }catch(e){box.textContent='Noise detection could not load. Check your internet and upload again. The other tools still work.';}
+}
+
+// Lower ticked sounds: near-mute when you are not talking, clean harder when you are
+function removeSounds(x){
+  const ticked=[...document.querySelectorAll('#noises input:checked')].map(c=>c.value);
+  if(!ticked.length)return x;
+  const hard=denoise(x,1),want=new Float32Array(x.length).fill(-1);
+  ticked.forEach(n=>found[n].times.forEach(t=>{
+    const talk=speechy.includes(t),a=Math.round(t*sr);
+    for(let i=a;i<a+sr*0.975&&i<x.length;i++)want[i]=talk?1:0;
+  }));
+  let mute=0,clean=0;const k=1/(sr*0.02);
   return x.map((v,i)=>{
-    comb[i]=v+0.7*(i>=D?comb[i-D]:0);
-    const metal=comb[i]*0.45,buzz=v*Math.sin(2*Math.PI*60*i/sr)*1.4;
-    return v*(1-ai)+ai*(0.7*metal+0.3*buzz);
+    mute+=((want[i]===0?1:0)-mute)*k;clean+=((want[i]===1?1:0)-clean)*k;
+    return (v*(1-clean)+hard[i]*clean)*(1-0.97*mute);
   });
 }
 
@@ -282,7 +395,7 @@ $('go').onclick=async()=>{
   $('go').disabled=true;
   try{
     say('1 of 3: removing noise…');await wait();
-    let x=denoise(raw,val('noise'));
+    let x=denoise(removeSounds(raw),val('noise'));
     say('2 of 3: tuning your voice…');await wait();
     x=retune(x,val('tune'),val('depth'));
     say('3 of 3: studio polish…');await wait();
