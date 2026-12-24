@@ -42,6 +42,7 @@ a.btn{display:inline-block;text-decoration:none}
 </section>
 
 <section>
+<button id="preset" class="main" aria-pressed="true" style="width:100%">Smooth voiceover: on</button>
 <label>Noise removal <output></output><input id="noise" type="range" max="100" value="60"></label>
 <div class="row" style="margin:12px 0"><button id="depth" aria-pressed="false">Voice depth: off</button><button id="enh" aria-pressed="false">Clarity: off</button></div>
 <label>Soften voice <output></output><input id="soft" type="range" max="100" value="40"></label>
@@ -50,6 +51,8 @@ a.btn{display:inline-block;text-decoration:none}
 <select id="key" aria-label="Key"></select>
 <select id="scale" aria-label="Scale"><option value="maj">Major</option><option value="chr">All notes</option><option value="pen">Pentatonic</option><option value="min">Minor</option></select>
 </div>
+<label>Remove echo (dry) <output></output><input id="dry" type="range" max="100" value="60"></label>
+<label>Add echo (wet) <output></output><input id="wet" type="range" max="100" value="0"></label>
 <label>AI voice effect <output></output><input id="ai" type="range" max="100" value="15"></label>
 <div id="noises"></div>
 <button id="go" class="main" disabled>Enhance voice</button>
@@ -79,6 +82,17 @@ document.querySelectorAll('input[type=range]').forEach(s=>{
   b.setAttribute('aria-pressed',on);b.classList.toggle('main',on);
   b.textContent=(id==='depth'?'Voice depth: ':'Clarity: ')+(on?'on':'off');
 });
+
+// The preset is on when the page opens
+function preset(on){
+  $('preset').setAttribute('aria-pressed',on);$('preset').classList.toggle('main',on);
+  $('preset').textContent='Smooth voiceover: '+(on?'on':'off');
+  if(!on)return;
+  Object.entries({noise:60,dry:55,wet:0,tune:0,ai:0,soft:30}).forEach(([id,v])=>{$(id).value=v;$(id).oninput();});
+  ['depth','enh'].forEach(id=>{if($(id).getAttribute('aria-pressed')==='true')$(id).onclick();});
+}
+$('preset').onclick=()=>preset($('preset').getAttribute('aria-pressed')!=='true');
+preset(true);
 
 function draw(d){
   const c=$('wave').getContext('2d'),step=Math.max(1,Math.floor(d.length/250));
@@ -178,6 +192,99 @@ function denoise(x,amt){
     }
   }
   return out.map((v,i)=>v/(norm[i]||1));
+}
+
+// Remove echo: predict the room's fading reflections from earlier sound and subtract them
+function dereverb(x,amt){
+  if(!amt)return x;
+  const N=1024,H=256,D=Math.max(1,Math.round(0.035*sr/H)),win=new Float32Array(N).map((_,i)=>0.5-0.5*Math.cos(2*Math.PI*i/N));
+  const out=new Float32Array(x.length),past=[],late=new Float32Array(N/2+1),gain=new Float32Array(N/2+1).fill(1);
+  const decay=Math.exp(-13.8*H/sr/0.6),floor=10**(-18*amt/20);
+  for(let s=-N+H;s<x.length;s+=H){
+    const re=new Float32Array(N),im=new Float32Array(N);
+    for(let i=0;i<N;i++)re[i]=(x[s+i]||0)*win[i];
+    fft(re,im);
+    const power=new Float32Array(N/2+1).map((_,k)=>re[k]**2+im[k]**2);
+    past.push(power);
+    const old=past.length>D?past.shift():null;
+    for(let k=0;k<=N/2;k++){
+      late[k]=decay*late[k]+(1-decay)*(old?old[k]:0)*0.9;
+      const want=Math.max(floor,1-(0.6+0.7*amt)*Math.sqrt(late[k]/(power[k]+1e-12)));
+      gain[k]+=(want-gain[k])*(want>gain[k]?0.8:0.45);
+      re[k]*=gain[k];im[k]*=gain[k];
+      if(k>0&&k<N/2){re[N-k]=re[k];im[N-k]=-im[k];}
+    }
+    fft(re,im,true);
+    for(let i=0;i<N;i++)if(s+i>=0&&s+i<x.length)out[s+i]+=re[i]/N*win[i]/1.5;
+  }
+  return out;
+}
+
+// Add echo: mix in a generated room
+async function reverb(x,amt){
+  if(!amt)return x;
+  const ctx=new OfflineAudioContext(1,x.length+sr,sr),buf=ctx.createBuffer(1,x.length,sr);
+  const ir=ctx.createBuffer(1,sr,sr),tail=ir.getChannelData(0);
+  for(let i=sr/50|0;i<sr;i++)tail[i]=(Math.random()*2-1)*Math.exp(-6*i/sr);
+  buf.copyToChannel(x,0);
+  const src=ctx.createBufferSource(),room=ctx.createConvolver(),wet=ctx.createGain();
+  src.buffer=buf;room.buffer=ir;wet.gain.value=0.9*amt;
+  src.connect(ctx.destination);src.connect(room).connect(wet).connect(ctx.destination);src.start();
+  const y=(await ctx.startRendering()).getChannelData(0);
+  let peak=0;for(const v of y)peak=Math.max(peak,Math.abs(v));
+  return peak>0.98?y.map(v=>v*0.98/peak):y;
+}
+
+// Smooth voiceover: shape the tone to match a reference recording, then even out the volume
+const BANDS=[80,125,200,315,500,800,1250,2000,3150,5000,8000,12000];
+const TARGET=[15,31.9,32.3,31.9,27.4,20.1,13.3,7.6,2.1,-5.9,-5.1,-10.7];
+function spectrum(x){
+  const N=2048,frames=[];
+  for(let s=0;s+N<=x.length;s+=N/2){
+    const re=new Float32Array(N),im=new Float32Array(N);let e=0;
+    for(let i=0;i<N;i++){re[i]=x[s+i]*(0.5-0.5*Math.cos(2*Math.PI*i/N));e+=x[s+i]**2;}
+    fft(re,im);frames.push({e,re,im});
+  }
+  frames.sort((a,b)=>b.e-a.e);
+  const loud=frames.slice(0,Math.ceil(frames.length*0.6));
+  return BANDS.map(c=>{
+    const a=Math.round(c/1.26*N/sr),b=Math.min(N/2,Math.round(c*1.26*N/sr));let t=0;
+    loud.forEach(f=>{for(let k=a;k<=b;k++)t+=f.re[k]**2+f.im[k]**2;});
+    return 10*Math.log10(t/(loud.length*(b-a+1))+1e-12);
+  });
+}
+function matchTone(x){
+  const own=spectrum(x),diff=TARGET.map((t,i)=>t-own[i]);
+  const mid=diff.slice(2,9).reduce((a,b)=>a+b)/7;
+  const gains=diff.map(d=>Math.max(-12,Math.min(9,d-mid)));
+  const at=f=>{
+    if(f<=BANDS[0])return f<60?-18:gains[0];
+    for(let i=1;i<BANDS.length;i++)if(f<=BANDS[i])
+      return gains[i-1]+(gains[i]-gains[i-1])*Math.log(f/BANDS[i-1])/Math.log(BANDS[i]/BANDS[i-1]);
+    return gains[BANDS.length-1];
+  };
+  const N=2048,H=512,out=new Float32Array(x.length);
+  const curve=new Float32Array(N/2+1).map((_,k)=>10**(at(k*sr/N)/20));
+  for(let s=-N+H;s<x.length;s+=H){
+    const re=new Float32Array(N),im=new Float32Array(N),win=i=>0.5-0.5*Math.cos(2*Math.PI*i/N);
+    for(let i=0;i<N;i++)re[i]=(x[s+i]||0)*win(i);
+    fft(re,im);
+    for(let k=0;k<=N/2;k++){
+      re[k]*=curve[k];im[k]*=curve[k];
+      if(k>0&&k<N/2){re[N-k]=re[k];im[N-k]=-im[k];}
+    }
+    fft(re,im,true);
+    for(let i=0;i<N;i++)if(s+i>=0&&s+i<x.length)out[s+i]+=re[i]/N*win(i)/1.5;
+  }
+  // gentle leveling: soften the loud peaks without adding punch
+  let peak=0;for(const v of out)peak=Math.max(peak,Math.abs(v));
+  let env=0;const up=Math.exp(-1/(sr*0.01)),down=Math.exp(-1/(sr*0.25)),knee=peak*0.25;
+  const y=out.map(v=>{
+    const a=Math.abs(v),c=a>env?up:down;env=c*env+(1-c)*a;
+    return env>knee?v*Math.sqrt(knee/env):v;
+  });
+  let top=0;for(const v of y)top=Math.max(top,Math.abs(v));
+  return top?y.map(v=>v*0.89/top):y;
 }
 
 // Pitch period (in samples) every 512 samples; 0 means no clear pitch
@@ -418,14 +525,16 @@ function soften(x,amt){
     fft(re,im);
     const mag=new Float32Array(N/2+1).map((_,k)=>Math.hypot(re[k],im[k]));
     for(let k=0;k<=N/2;k++){
-      const f=k*sr/N,high=Math.min(1,Math.max(0,(f-1800)/1700));
+      const f=k*sr/N,high=Math.min(1,Math.max(0,(f-1000)/2000));
       let sum=0;for(let q=k-8;q<=k+8;q++)sum+=mag[Math.abs(q>N/2?N-q:q)];
-      const limit=sum/17*(2.5-1.3*amt);
+      const mean=sum/17,limit=mean*(2.5-1.7*amt);
       let want=mag[k];
       if(high&&want>limit)want+=(limit-want)*amt;
-      if(f>1200)want+=(prev[k]-want)*0.55*amt;
+      if(f>600)want+=(prev[k]-want)*0.7*amt;
       prev[k]=want;
-      const g=Math.min(1.5,want/(mag[k]+1e-9))*10**(-11*amt*high/20);
+      // turn down the gritty hiss between the voice's harmonics
+      const grit=f>500?1-0.6*amt*Math.max(0,1-mag[k]/(mean+1e-9)):1;
+      const g=Math.min(1.5,want/(mag[k]+1e-9))*grit*10**(-20*amt*high/20);
       re[k]*=g;im[k]*=g;
       if(k>0&&k<N/2){re[N-k]=re[k];im[N-k]=-im[k];}
     }
@@ -451,11 +560,13 @@ $('go').onclick=async()=>{
   $('go').disabled=true;
   try{
     say('1 of 3: removing noise…');await wait();
-    let x=denoise(removeSounds(raw),val('noise'));
+    let x=dereverb(denoise(removeSounds(raw),val('noise')),val('dry'));
     say('2 of 3: tuning your voice…');await wait();
     x=retune(x,val('tune'),val('depth'),val('ai'));
     say('3 of 3: studio polish…');await wait();
     x=soften(await studio(x,val('depth'),val('enh')),val('soft'));
+    if($('preset').getAttribute('aria-pressed')==='true')x=matchTone(x);
+    x=await reverb(x,val('wet'));
     const url=URL.createObjectURL(wav(x,sr));
     $('after').src=url;$('dl').href=url;$('results').hidden=false;draw(x);
     say('Done. Compare the two below. Change a slider and enhance again if needed.');
